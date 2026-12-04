@@ -109,8 +109,47 @@ const ChatWindow = ({ user }) => {
     const videoPreviewRef = useRef(null);
     const streamRef = useRef(null);
     const callChannelRef = useRef(null);
+    const groupChannelRef = useRef(null);
+    const activeGroupIdRef = useRef(null);
+    const incomingCallRef = useRef(null);
+    const activeCallRef = useRef(null);
+
+    useEffect(() => {
+        incomingCallRef.current = incomingCall;
+    }, [incomingCall]);
+
+    useEffect(() => {
+        activeCallRef.current = activeCall;
+    }, [activeCall]);
+
+    const upsertTimelineMessage = (prev, incomingMsg, replaceTempId = null) => {
+        const filtered = replaceTempId ? prev.filter(m => m.id !== replaceTempId) : prev;
+        const existingIdx = filtered.findIndex(
+            m => m.id === incomingMsg.id && m.category === incomingMsg.category
+        );
+
+        let next;
+        if (existingIdx !== -1) {
+            next = filtered.map((m, idx) =>
+                idx === existingIdx ? { ...m, ...incomingMsg } : m
+            );
+        } else {
+            next = [...filtered, incomingMsg];
+        }
+
+        return next.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    };
 
     const onIncomingCall = (callData) => {
+        if (!callData) return;
+        const currentActive = activeCallRef.current;
+        const currentIncoming = incomingCallRef.current;
+        if (
+            (currentActive && (currentActive.callId === callData.callId || (callData.dbCallId && currentActive.dbCallId === callData.dbCallId))) ||
+            (currentIncoming && (currentIncoming.callId === callData.callId || (callData.dbCallId && currentIncoming.dbCallId === callData.dbCallId)))
+        ) {
+            return;
+        }
         setIncomingCall(callData);
         startRingtone();
         triggerSystemNotification(
@@ -142,9 +181,16 @@ const ChatWindow = ({ user }) => {
             })
             .on('broadcast', { event: 'call:ended' }, (event) => {
                 const payload = event.payload || event;
-                if (payload && incomingCall && incomingCall.callId === payload.callId) {
+                if (!payload) return;
+                if (incomingCallRef.current && incomingCallRef.current.callId === payload.callId) {
                     setIncomingCall(null);
                     stopRingtone();
+                }
+                if (activeCallRef.current && activeCallRef.current.callId === payload.callId) {
+                    setActiveCall(null);
+                    if (activeGroupIdRef.current) {
+                        fetchMessages(activeGroupIdRef.current);
+                    }
                 }
             })
             .subscribe();
@@ -284,6 +330,8 @@ const ChatWindow = ({ user }) => {
                 new Date(a.created_at) - new Date(b.created_at)
             );
 
+            if (activeGroupIdRef.current !== groupId) return;
+
             setMessages(timeline);
             scrollToBottom();
         } catch (err) {
@@ -292,25 +340,75 @@ const ChatWindow = ({ user }) => {
     };
 
     useEffect(() => {
-        if (!selectedGroup) return;
+        const groupId = selectedGroup?.id;
+        if (!groupId) {
+            activeGroupIdRef.current = null;
+            setMessages([]);
+            return;
+        }
 
-        fetchMessages(selectedGroup.id);
-        const groupId = selectedGroup.id;
+        let isActive = true;
+        activeGroupIdRef.current = groupId;
+        setMessages([]);
+        setContextMenu(null);
+        setReplyingToMessage(null);
+        setEditingMessage(null);
 
-        // Realtime subscription: react to every change immediately
+        fetchMessages(groupId);
+
+        // Realtime subscription: Broadcast (guaranteed immediate delivery) + Postgres Changes (CDC redundancy)
         const channel = supabase.channel(`group-chat-${groupId}`, {
-            config: { broadcast: { self: true } }
-        })
+            config: { broadcast: { self: false } }
+        });
+        groupChannelRef.current = channel;
+
+        channel
+            .on('broadcast', { event: 'message:new' }, ({ payload }) => {
+                if (!isActive || activeGroupIdRef.current !== groupId || !payload) return;
+                setMessages(prev => upsertTimelineMessage(prev, payload));
+                scrollToBottom();
+            })
+            .on('broadcast', { event: 'message:updated' }, ({ payload }) => {
+                if (!isActive || activeGroupIdRef.current !== groupId || !payload) return;
+                setMessages(prev => prev.map(m =>
+                    m.id === payload.id && m.category === 'message'
+                        ? { ...m, ...payload }
+                        : m
+                ));
+            })
+            .on('broadcast', { event: 'timeline:sync' }, () => {
+                if (!isActive || activeGroupIdRef.current !== groupId) return;
+                fetchMessages(groupId);
+            })
             .on('postgres_changes',
                 { event: 'INSERT', filter: `group_id=eq.${groupId}`, schema: 'public', table: 'messages' },
                 async (payload) => {
+                    if (!isActive || activeGroupIdRef.current !== groupId) return;
                     const newMsg = payload.new;
-                    // Fetch the author info for the new message
                     const { data: author } = await supabase
                         .from('users')
                         .select('id, username, full_name, profile_pic')
                         .eq('id', newMsg.user_id)
                         .single();
+
+                    let replyTo = null;
+                    if (newMsg.reply_to_message_id) {
+                        const { data: replyRow } = await supabase
+                            .from('messages')
+                            .select('id, content, users:users!messages_user_id_fkey(username, full_name)')
+                            .eq('id', newMsg.reply_to_message_id)
+                            .maybeSingle();
+                        if (replyRow) {
+                            replyTo = {
+                                id: replyRow.id,
+                                content: replyRow.content,
+                                username: replyRow.users?.username,
+                                full_name: replyRow.users?.full_name
+                            };
+                        }
+                    }
+
+                    if (!isActive || activeGroupIdRef.current !== groupId) return;
 
                     const formatted = {
                         ...newMsg,
@@ -320,27 +418,21 @@ const ChatWindow = ({ user }) => {
                         reactions: [],
                         is_deleted: false,
                         is_pinned: false,
-                        reply_to: null,
+                        reply_to: replyTo,
                         category: 'message',
                         message_reactions: [],
                         pinned_messages: [],
                         deleted_messages: [],
                     };
 
-                    setMessages(prev => {
-                        // Avoid duplicates
-                        if (prev.some(m => m.id === formatted.id && m.category === 'message')) return prev;
-                        const updated = [...prev, formatted].sort((a, b) =>
-                            new Date(a.created_at) - new Date(b.created_at)
-                        );
-                        return updated;
-                    });
-                    setTimeout(() => scrollToBottom(), 50);
+                    setMessages(prev => upsertTimelineMessage(prev, formatted));
+                    scrollToBottom();
                 }
             )
             .on('postgres_changes',
                 { event: 'UPDATE', filter: `group_id=eq.${groupId}`, schema: 'public', table: 'messages' },
                 (payload) => {
+                    if (!isActive || activeGroupIdRef.current !== groupId) return;
                     setMessages(prev => prev.map(m =>
                         m.id === payload.new.id && m.category === 'message'
                             ? { ...m, ...payload.new }
@@ -350,22 +442,24 @@ const ChatWindow = ({ user }) => {
             )
             .on('postgres_changes',
                 { event: '*', schema: 'public', table: 'message_reactions' },
-                () => { fetchMessages(groupId); }
+                () => { if (isActive && activeGroupIdRef.current === groupId) fetchMessages(groupId); }
             )
             .on('postgres_changes',
                 { event: '*', schema: 'public', table: 'deleted_messages' },
-                () => { fetchMessages(groupId); }
+                () => { if (isActive && activeGroupIdRef.current === groupId) fetchMessages(groupId); }
             )
             .on('postgres_changes',
                 { event: '*', filter: `group_id=eq.${groupId}`, schema: 'public', table: 'pinned_messages' },
-                () => { fetchMessages(groupId); }
+                () => { if (isActive && activeGroupIdRef.current === groupId) fetchMessages(groupId); }
             )
             .on('postgres_changes',
                 { event: 'INSERT', filter: `group_id=eq.${groupId}`, schema: 'public', table: 'call_history' },
                 async (payload) => {
+                    if (!isActive || activeGroupIdRef.current !== groupId) return;
                     const ch = payload.new;
                     const { data: caller } = await supabase
                         .from('users').select('username, full_name').eq('id', ch.caller_id).single();
+                    if (!isActive || activeGroupIdRef.current !== groupId) return;
                     const formatted = {
                         ...ch,
                         username: caller?.username || 'Unknown',
@@ -373,17 +467,13 @@ const ChatWindow = ({ user }) => {
                         category: 'call_history',
                         created_at: ch.started_at
                     };
-                    setMessages(prev => {
-                        if (prev.some(m => m.id === ch.id && m.category === 'call_history')) return prev;
-                        return [...prev, formatted].sort((a, b) =>
-                            new Date(a.created_at) - new Date(b.created_at)
-                        );
-                    });
+                    setMessages(prev => upsertTimelineMessage(prev, formatted));
                 }
             )
             .on('postgres_changes',
                 { event: 'UPDATE', filter: `group_id=eq.${groupId}`, schema: 'public', table: 'call_history' },
                 (payload) => {
+                    if (!isActive || activeGroupIdRef.current !== groupId) return;
                     setMessages(prev => prev.map(m =>
                         m.id === payload.new.id && m.category === 'call_history'
                             ? { ...m, ...payload.new, created_at: payload.new.started_at }
@@ -391,12 +481,20 @@ const ChatWindow = ({ user }) => {
                     ));
                 }
             )
-            .subscribe();
+            .subscribe((status, err) => {
+                if (err) {
+                    console.warn('Group realtime subscription warning:', err);
+                }
+            });
 
         return () => {
+            isActive = false;
+            if (groupChannelRef.current === channel) {
+                groupChannelRef.current = null;
+            }
             supabase.removeChannel(channel);
         };
-    }, [selectedGroup]);
+    }, [selectedGroup?.id]);
 
     useEffect(() => {
         if (mediaType === 'video' && videoPreviewRef.current && streamRef.current) {
@@ -655,21 +753,79 @@ const ChatWindow = ({ user }) => {
 
     const sendMessage = async (type, content, metadata = {}) => {
         if (!selectedGroup) return;
+        const targetGroupId = selectedGroup.id;
+        const replySnapshot = replyingToMessage;
+        const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+        const optimisticMsg = {
+            id: tempId,
+            group_id: targetGroupId,
+            user_id: user.id,
+            type,
+            content,
+            reply_to_message_id: replySnapshot ? replySnapshot.id : null,
+            ...metadata,
+            created_at: new Date().toISOString(),
+            username: user.username || 'Unknown',
+            full_name: user.full_name || user.username || 'Unknown',
+            profile_pic: user.profile_pic || null,
+            reactions: [],
+            is_deleted: false,
+            is_pinned: false,
+            reply_to: replySnapshot ? {
+                id: replySnapshot.id,
+                content: replySnapshot.content,
+                username: replySnapshot.username,
+                full_name: replySnapshot.full_name
+            } : null,
+            category: 'message',
+            message_reactions: [],
+            pinned_messages: [],
+            deleted_messages: []
+        };
+
+        setMessages(prev => upsertTimelineMessage(prev, optimisticMsg));
+        setReplyingToMessage(null);
+        scrollToBottom();
+
         try {
-            const { error } = await supabase
+            const { data: insertedMsg, error } = await supabase
                 .from('messages')
                 .insert({
-                    group_id: selectedGroup.id,
+                    group_id: targetGroupId,
                     user_id: user.id,
                     type,
                     content,
-                    reply_to_message_id: replyingToMessage ? replyingToMessage.id : null,
+                    reply_to_message_id: replySnapshot ? replySnapshot.id : null,
                     ...metadata
-                });
+                })
+                .select('*')
+                .single();
             if (error) throw error;
-            setReplyingToMessage(null);
+
+            const confirmedMsg = {
+                ...optimisticMsg,
+                ...insertedMsg,
+                reply_to: optimisticMsg.reply_to
+            };
+
+            if (activeGroupIdRef.current === targetGroupId) {
+                setMessages(prev => upsertTimelineMessage(prev, confirmedMsg, tempId));
+            }
+
+            if (groupChannelRef.current && activeGroupIdRef.current === targetGroupId) {
+                groupChannelRef.current.send({
+                    type: 'broadcast',
+                    event: 'message:new',
+                    payload: confirmedMsg
+                });
+            }
         } catch (err) {
             console.error('Failed to send message:', err);
+            if (activeGroupIdRef.current === targetGroupId) {
+                setMessages(prev => prev.filter(m => m.id !== tempId));
+            }
+            alert('Failed to send message');
         }
     };
 
@@ -750,21 +906,10 @@ const ChatWindow = ({ user }) => {
     const startGroupCall = async (isVideo) => {
         if (!selectedGroup) return;
 
-        const callId = `call_${Date.now()}`;
-        const callData = {
-            callId,
-            isVideo,
-            groupId: selectedGroup.id,
-            groupName: selectedGroup.name,
-            callerId: user.id,
-            callerName: user.full_name || user.username,
-            participants: []
-        };
-        
-        let dbCallId = null;
+        let dbCall = null;
         try {
-            // Log to database call history (registers in timeline and triggers real-time signal)
-            const { data: dbCall, error: callError } = await supabase
+            // Log to database call history first so canonical callId matches both broadcast and DB realtime fallback
+            const { data, error: callError } = await supabase
                 .from('call_history')
                 .insert({
                     group_id: selectedGroup.id,
@@ -776,14 +921,43 @@ const ChatWindow = ({ user }) => {
                 .select()
                 .single();
 
-            if (dbCall) dbCallId = dbCall.id;
+            if (!callError && data) dbCall = data;
         } catch (err) {
             console.error("Failed to start call in db:", err);
         }
 
-        const activeCallData = { ...callData, dbCallId, participants: [] };
+        const callId = dbCall?.id ? `call_${dbCall.id}` : `call_${Date.now()}`;
+        const activeCallData = {
+            callId,
+            dbCallId: dbCall?.id || null,
+            started_at: dbCall?.started_at || new Date().toISOString(),
+            isVideo,
+            groupId: selectedGroup.id,
+            groupName: selectedGroup.name,
+            callerId: user.id,
+            callerName: user.full_name || user.username,
+            participants: []
+        };
 
-        // Send broadcast first
+        if (dbCall) {
+            setMessages(prev => upsertTimelineMessage(prev, {
+                ...dbCall,
+                username: user.username || 'Unknown',
+                full_name: user.full_name || user.username || 'Unknown',
+                category: 'call_history',
+                created_at: dbCall.started_at
+            }));
+        }
+
+        if (groupChannelRef.current) {
+            groupChannelRef.current.send({
+                type: 'broadcast',
+                event: 'timeline:sync',
+                payload: {}
+            });
+        }
+
+        // Send call signaling broadcast
         if (callChannelRef.current) {
             try {
                 await callChannelRef.current.send({
@@ -825,20 +999,23 @@ const ChatWindow = ({ user }) => {
 
     const endCall = async () => {
         stopRingtone();
-        if (callChannelRef.current && activeCall) {
+        const currentCall = activeCallRef.current;
+        setActiveCall(null);
+
+        if (callChannelRef.current && currentCall) {
             try {
                 await callChannelRef.current.send({
                     type: 'broadcast',
                     event: 'call:ended',
-                    payload: { callId: activeCall.callId }
+                    payload: { callId: currentCall.callId }
                 });
             } catch (e) {
                 console.warn("End call broadcast error:", e);
             }
         }
 
-        if (activeCall && activeCall.callerId === user.id && activeCall.dbCallId) {
-            const startedAt = new Date(activeCall.started_at || Date.now());
+        if (currentCall && currentCall.callerId === user.id && currentCall.dbCallId) {
+            const startedAt = new Date(currentCall.started_at || Date.now());
             const duration = Math.floor((Date.now() - startedAt.getTime()) / 1000);
             
             await supabase
@@ -847,11 +1024,19 @@ const ChatWindow = ({ user }) => {
                     ended_at: new Date().toISOString(),
                     duration: duration > 0 ? duration : 0
                 })
-                .eq('id', activeCall.dbCallId);
+                .eq('id', currentCall.dbCallId);
         }
-        setActiveCall(null);
-        if (selectedGroup) {
-            fetchMessages(selectedGroup.id);
+
+        if (groupChannelRef.current) {
+            groupChannelRef.current.send({
+                type: 'broadcast',
+                event: 'timeline:sync',
+                payload: {}
+            });
+        }
+
+        if (activeGroupIdRef.current) {
+            fetchMessages(activeGroupIdRef.current);
         }
     };
 
@@ -925,15 +1110,14 @@ const ChatWindow = ({ user }) => {
                     break;
 
                 case 'delete-all':
-                    if (confirm('Delete this message for everyone?')) {
-                        await supabase
-                            .from('deleted_messages')
-                            .insert({
-                                message_id: message.id,
-                                user_id: user.id,
-                                deleted_for_all: true
-                            });
-                    }
+                    if (!confirm('Delete this message for everyone?')) return;
+                    await supabase
+                        .from('deleted_messages')
+                        .insert({
+                            message_id: message.id,
+                            user_id: user.id,
+                            deleted_for_all: true
+                        });
                     break;
 
                 case 'delete-me':
@@ -945,6 +1129,17 @@ const ChatWindow = ({ user }) => {
                             deleted_for_all: false
                         });
                     break;
+            }
+
+            if (selectedGroup && ['react', 'pin', 'delete-all', 'delete-me'].includes(action)) {
+                fetchMessages(selectedGroup.id);
+                if (action !== 'delete-me' && groupChannelRef.current) {
+                    groupChannelRef.current.send({
+                        type: 'broadcast',
+                        event: 'timeline:sync',
+                        payload: {}
+                    });
+                }
             }
         } catch (err) {
             console.error('Message action failed:', err);
@@ -958,16 +1153,31 @@ const ChatWindow = ({ user }) => {
 
         if (editingMessage) {
             try {
+                const updatedFields = {
+                    content: inputText,
+                    edit_count: (editingMessage.edit_count || 0) + 1,
+                    edited_at: new Date().toISOString()
+                };
                 const { error } = await supabase
                     .from('messages')
-                    .update({
-                        content: inputText,
-                        edit_count: (editingMessage.edit_count || 0) + 1,
-                        edited_at: new Date().toISOString()
-                    })
+                    .update(updatedFields)
                     .eq('id', editingMessage.id);
 
                 if (error) throw error;
+
+                setMessages(prev => prev.map(m =>
+                    m.id === editingMessage.id && m.category === 'message'
+                        ? { ...m, ...updatedFields }
+                        : m
+                ));
+
+                if (groupChannelRef.current) {
+                    groupChannelRef.current.send({
+                        type: 'broadcast',
+                        event: 'message:updated',
+                        payload: { id: editingMessage.id, ...updatedFields }
+                    });
+                }
 
                 setEditingMessage(null);
                 setInputText('');
@@ -1103,7 +1313,7 @@ const ChatWindow = ({ user }) => {
     };
 
     if (activeCall) {
-        return <CallWindow callId={activeCall.callId} isVideo={activeCall.isVideo} onEnd={endCall} participants={activeCall.participants} user={user} />;
+        return <CallWindow callId={activeCall.callId} isVideo={activeCall.isVideo} isInitiator={activeCall.callerId === user.id} onEnd={endCall} participants={activeCall.participants} user={user} />;
     }
 
     return (
@@ -1358,10 +1568,10 @@ const ChatWindow = ({ user }) => {
                         </div>
 
                         <div style={{ flex: 1, overflowY: 'auto', marginBottom: '1rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                            {messages.filter(m => m.category === 'message' ? !m.is_deleted : true).map((m, i) => (
+                            {messages.filter(m => m.category === 'message' ? !m.is_deleted : true).map((m) => (
                                 m.category === 'call_history' ? (
                                     // Render call history
-                                    <div key={i} style={{
+                                    <div key={`${m.category}-${m.id}`} style={{
                                         padding: '0.75rem',
                                         backgroundColor: 'var(--bg-tertiary)',
                                         borderRadius: 'var(--radius-md)',
@@ -1388,7 +1598,7 @@ const ChatWindow = ({ user }) => {
                                     </div>
                                 ) : (
                                     // Render message
-                                    <div key={i} style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.5rem' }}>
+                                    <div key={`${m.category}-${m.id}`} style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.5rem' }}>
                                         {m.user_id !== user.id && (
                                             <div style={{
                                                 width: '32px',

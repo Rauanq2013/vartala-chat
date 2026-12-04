@@ -43,10 +43,28 @@ function App() {
                 }
 
                 if (data) {
-                    setUser(data);
+                    setUser(prev => {
+                        if (
+                            prev &&
+                            prev.id === data.id &&
+                            prev.auth_id === data.auth_id &&
+                            prev.username === data.username &&
+                            prev.full_name === data.full_name &&
+                            prev.email === data.email &&
+                            prev.profile_pic === data.profile_pic &&
+                            prev.status === data.status &&
+                            prev.is_admin === data.is_admin
+                        ) {
+                            return prev;
+                        }
+                        return data;
+                    });
                 } else {
                     // Fallback if public profile isn't ready
-                    setUser({ id: session.user.id, email: session.user.email, username: session.user.user_metadata?.username, is_admin: 0 });
+                    setUser(prev => {
+                        if (prev && prev.id === session.user.id) return prev;
+                        return { id: session.user.id, email: session.user.email, username: session.user.user_metadata?.username, is_admin: 0 };
+                    });
                 }
             } else {
                 setUser(null);
@@ -118,6 +136,7 @@ function App() {
                             <Route path="/" element={user ? <ChatWindow user={user} /> : <Navigate to="/login" />} />
                             <Route path="/requests" element={user ? <JoinRequests user={user} /> : <Navigate to="/login" />} />
                             <Route path="/admin" element={user && user.is_admin === 1 ? <AdminPanel /> : <Navigate to="/" />} />
+                            <Route path="*" element={<Navigate to={user ? "/" : "/login"} replace />} />
                         </Routes>
                     </main>
                 </>

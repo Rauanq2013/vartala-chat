@@ -1,8 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useWebRTC } from '../hooks/useWebRTC';
-import { supabase } from '../supabaseClient';
 
-const CallWindow = ({ callId, isVideo, onEnd, participants: initialParticipants, user }) => {
+const CallWindow = ({ callId, isVideo, isInitiator = true, onEnd, participants: initialParticipants, user }) => {
+    const onEndRef = useRef(onEnd);
+    useEffect(() => {
+        onEndRef.current = onEnd;
+    }, [onEnd]);
+
     const {
         localStream,
         remoteStreams,
@@ -12,42 +16,43 @@ const CallWindow = ({ callId, isVideo, onEnd, participants: initialParticipants,
         toggleAudio,
         toggleVideo,
         endCall
-    } = useWebRTC(callId, true, user);
+    } = useWebRTC(callId, isInitiator, user, () => onEndRef.current?.());
 
     const [isAudioEnabled, setIsAudioEnabled] = useState(true);
     const [isVideoEnabled, setIsVideoEnabled] = useState(isVideo);
     const localVideoRef = useRef(null);
 
     useEffect(() => {
+        let cancelled = false;
         startCall(isVideo).then(stream => {
+            if (cancelled) {
+                stream.getTracks().forEach(track => track.stop());
+                return;
+            }
             if (localVideoRef.current) {
                 localVideoRef.current.srcObject = stream;
             }
 
-            initialParticipants.forEach(p => {
+            (initialParticipants || []).forEach(p => {
                 createOffer(p.socketId, p.username);
             });
         }).catch(err => {
+            if (cancelled) return;
             alert('Could not access camera/microphone: ' + err.message);
-            onEnd();
+            onEndRef.current?.();
         });
 
         return () => {
-            endCall();
+            cancelled = true;
+            endCall(false);
         };
     }, []);
 
     useEffect(() => {
-        const callChannel = supabase.channel(`call-ended-${callId}`)
-            .on('broadcast', { event: 'call:ended' }, () => {
-                onEnd();
-            })
-            .subscribe();
-            
-        return () => {
-            supabase.removeChannel(callChannel);
-        };
-    }, [callId, onEnd]);
+        if (localVideoRef.current && localStream) {
+            localVideoRef.current.srcObject = localStream;
+        }
+    }, [localStream]);
 
     const handleToggleAudio = () => {
         const enabled = toggleAudio();
@@ -60,8 +65,8 @@ const CallWindow = ({ callId, isVideo, onEnd, participants: initialParticipants,
     };
 
     const handleEndCall = () => {
-        endCall();
-        onEnd();
+        endCall(true);
+        onEndRef.current?.();
     };
 
     const displayedStreams = Array.from(remoteStreams.entries()).slice(0, 6);
@@ -223,11 +228,33 @@ const CallWindow = ({ callId, isVideo, onEnd, participants: initialParticipants,
 
 const RemoteVideo = ({ stream, username }) => {
     const videoRef = useRef(null);
+    const [autoplayBlocked, setAutoplayBlocked] = useState(false);
 
     useEffect(() => {
-        if (videoRef.current && stream) {
-            videoRef.current.srcObject = stream;
-        }
+        const el = videoRef.current;
+        if (!el || !stream) return;
+
+        el.srcObject = stream;
+        el.muted = false;
+
+        const tryPlay = () => {
+            const playPromise = el.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise
+                    .then(() => setAutoplayBlocked(false))
+                    .catch((err) => {
+                        if (err.name === 'NotAllowedError') {
+                            setAutoplayBlocked(true);
+                        }
+                    });
+            }
+        };
+
+        tryPlay();
+        stream.addEventListener('addtrack', tryPlay);
+        return () => {
+            stream.removeEventListener('addtrack', tryPlay);
+        };
     }, [stream]);
 
     return (
@@ -248,6 +275,25 @@ const RemoteVideo = ({ stream, username }) => {
                     objectFit: 'cover'
                 }}
             />
+            {autoplayBlocked && (
+                <button
+                    onClick={() => {
+                        videoRef.current?.play().then(() => setAutoplayBlocked(false)).catch(() => {});
+                    }}
+                    className="btn btn-primary"
+                    style={{
+                        position: 'absolute',
+                        top: '50%',
+                        left: '50%',
+                        transform: 'translate(-50%, -50%)',
+                        zIndex: 2,
+                        padding: '0.5rem 1rem',
+                        fontSize: '0.875rem'
+                    }}
+                >
+                    🔊 Tap to Enable Audio
+                </button>
+            )}
             <div style={{
                 position: 'absolute',
                 bottom: '0.5rem',
